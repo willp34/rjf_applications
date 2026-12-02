@@ -1,0 +1,11 @@
+
+.job-feed{display:grid; gap:15px;}
+.job-item{
+    padding:15px;
+    border: 1px solid #ddd;
+    border-radius: 6px;
+    margin-bottom:15px
+}
+
+.job-item h3{
+    margin:  0 0 5px}
