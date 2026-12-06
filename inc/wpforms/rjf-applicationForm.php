@@ -45,9 +45,10 @@
                 return;
             }
 
-            $cv_url = $this->upload_cv( $data['job_id']);
+            $upload = $this->upload_cv( $data['job_id']);
 
-            if (!$cv_url) {
+            if (!$upload
+            ) {
                 $this->log('Application rejected: CV upload failed.');
                 return;
             }
@@ -55,6 +56,7 @@
              $applicant_id = $this->create_applicant($data);
 
              if (!$applicant_id) {
+                 $this->delete_uploaded_cv($upload["file"])
                 return;
             }
 
@@ -62,7 +64,7 @@
             $this->save_applicant_meta(
                 $applicant_id,
                 $data,
-                $cv_url
+                $upload["url"]
             );
         }
 
@@ -81,40 +83,52 @@
 
         private function get_application_data($fields)
         {
-            if (
-                empty($fields[1]['first']) ||
-                empty($fields[1]['last']) ||
-                empty($fields[2]['value']) ||
-                empty($fields[11]['value'])
-            ) {
-                $this->log('Application rejected: required fields missing.');
-
+            if (!is_array($fields)) {
                 return false;
             }
 
-            $first_name = sanitize_text_field(
-                $fields[1]['first']
-            );
+            // Validate required field structure.
+            if (
+                !isset(
+                    $fields[1]['first'],
+                    $fields[1]['last'],
+                    $fields[2]['value'],
+                    $fields[11]['value']
+                ) ||
+                !is_string($fields[1]['first']) ||
+                !is_string($fields[1]['last']) ||
+                !is_string($fields[2]['value']) ||
+                !is_string($fields[11]['value'])
+            ) {
+                $this->log('Application rejected: invalid field structure.');
+                return false;
+            }
 
-            $last_name = sanitize_text_field(
-                $fields[1]['last']
-            );
 
-            $email = sanitize_email(
-                $fields[2]['value']
-            );
+            $first_name = sanitize_text_field($fields[1]['first']);
+            $last_name  = sanitize_text_field($fields[1]['last']);
+            $email      = sanitize_email($fields[2]['value']);
+            $mobile     = '';
 
-            $mobile = sanitize_text_field(
-                $fields[4]['value'] ?? ''
-            );
+            if (isset($fields[4]['value'])) {
+                if (!is_string($fields[4]['value'])) {
+                    return false;
+                }
 
-            $job_id = absint(
-                $fields[11]['value']
-            );
+                $mobile = sanitize_text_field($fields[4]['value']);
+            }
+            $job_id = absint($fields[11]['value']);
 
-            if (!$email || !$job_id) {
-                $this->log('Application rejected: invalid email or job ID.');
-
+            if (
+                $first_name === '' ||
+                $last_name === '' ||
+                strlen($first_name) > 100 ||
+                strlen($last_name) > 100 ||
+                !is_email($email) ||
+                !$job_id ||
+                strlen($mobile) > 30
+            ) {
+                $this->log('Application rejected: invalid applicant data.');
                 return false;
             }
 
@@ -163,64 +177,140 @@
         * Returns the uploaded URL or false.
         */
         private function upload_cv($job_id){
-            if (
-                empty($_FILES['wpforms']['name']['fields'][self::CV_FIELD_ID])
-            ) {
-                $this->log('CV upload failed: no file supplied.');
+            $job_id = absint($job_id);
 
-                return false;
-            }
-            $job = get_post($job_id);
-            if (!$job || $job->post_type !== 'job') {
-                $this->log('CV upload failed: invalid job ID.');
+            // Validate Job
+            if(!$this->is_valid_job($job_id))
+            {
+                $this->log('CV upload failed: invalid job.');
                 return false;
             }
 
-            require_once ABSPATH . 'wp-admin/includes/file.php';
+            //require_once ABSPATH . 'wp-admin/includes/file.php';
+             // Validate incoming file structure.
+             $field_id =self::CV_FIELD_ID;
+             if(
+                 !isset(
+                     $_FILES['wpforms']['name']['fields'][$field_id],
+                     $_FILES['wpforms']['tmp_name']['fields'][$field_id],
+                     $_FILES['wpforms']['error']['fields'][$field_id],
+                     $_FILES['wpforms']['size']['fields'][$field_id])
+            ){
+                $this->log('CV upload failed: missing file data.');
+                return false;
+            }
 
-            $job_folder =  $job_id . '-' . sanitize_title($job->post_title);
             $field = $_FILES['wpforms'];
             $file = [
                 'name'     => sanitize_file_name(
-                    $field['name']['fields'][self::CV_FIELD_ID]
+                    $field['name']['fields'][$field_id]
                 ),
-                'type'     => $field['type']['fields'][self::CV_FIELD_ID],
-                'tmp_name' => $field['tmp_name']['fields'][self::CV_FIELD_ID],
-                'error'    => $field['error']['fields'][self::CV_FIELD_ID],
-                'size'     => $field['size']['fields'][self::CV_FIELD_ID],
+                'type'     => $field['type']['fields'][$field_id] ?? '',
+                'tmp_name' => $field['tmp_name']['fields'][$field_id],
+                'error'    => $field['error']['fields'][$field_id],
+                'size'     => $field['size']['fields'][$field_id],
             ];
 
-            //custom upload directory
+            // Validte upload error .
 
-            $this->current_job_folder = $job_folder;
+
+            //custom upload directory
+            if ($file['error'] !== UPLOAD_ERR_OK) {
+                    $this->log('CV upload failed: PHP upload error.');
+                    return false;
+                }
+
+            // Validate temporary file.
+            if (
+                !is_string($file['tmp_name']) ||
+                !is_uploaded_file($file['tmp_name'])
+            ) {
+                $this->log('CV upload failed: invalid temporary file.');
+                return false;
+            }
+
+            // Validate actural file size
+
+            $actual_size = filesize($file['tmp_name']);
+
+            if (
+                $actual_size === false ||
+                $actual_size <= 0 ||
+                $actual_size > (5 * MB_IN_BYTES)
+            ) {
+                $this->log('CV upload failed: invalid file size.');
+                return false;
+            }
+            // Use actual file size
+            $file['size'] = $actual_size;
+            // Allowed file types
+            $allowed_mimes = [
+                'pdf'  => 'application/pdf',
+                'doc'  => 'application/msword',
+                'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            ];
+            //Prepare upload
+            require_once ABSPATH . 'wp-admin/includes/file.php';
+
+            $this->current_job_folder =$job_id . '-' . sanitize_title($job->post_title);
             add_filter('upload_dir',
                        [$this, 'application_upload_dir']
                        );
 
-            $uploaded = wp_handle_upload(
+
+
+            try {
+
+                 $uploaded = wp_handle_upload(
                 $file,
                 [
                     'test_form' => false,
+                    'test_type' => true,
+                    'mimes'     => $allowed_mimes,
                 ]
-            );
-            // remove filter
-            remove_filter('upload_dir',
-                          [$this,'application_upload_dir']
-                          );
-
-            if ( isset($uploaded['error']) ) {
-                $this->log(
-                    'CV upload error: ' . $uploaded['error']
                 );
+            }finally {
+                 // remove filter
+                remove_filter('upload_dir',
+                            [$this,'application_upload_dir']
+                            );
+                $this->current_job_folder = null;
+            }
+            // Handle upload errors.
+            if (
+                !is_array($uploaded) ||
+                !empty($uploaded['error']) ||
+                empty($uploaded['file']) ||
+                empty($uploaded['url'])
+            ) {
+                $this->log('CV upload failed: WordPress upload error.');
+                return false;
+            }
+            return [
+                'url' => esc_url_raw($uploaded['url']),
+                'file'=> $uploaded['file']
+            ]
+        }
+
+        /*
+         * valid job
+         */
+        private function is_valid_job($job_id)
+        {
+            $job = get_post(absint($job_id));
+
+            if (
+                !$job ||
+                $job->post_type !== 'job' ||
+                $job->post_status !== 'publish'
+            ) {
                 return false;
             }
 
-            if (empty($uploaded['url'])) {
-                $this->log('CV upload failed: no URL returned.');
+            // Add your closing-date and application-status
+            // checks here if your job system supports them.
 
-                return false;
-            }
-            return esc_url_raw($uploaded['url']);
+            return true;
         }
 
         /**
@@ -230,7 +320,7 @@
         {
             $applicant_id = wp_insert_post([
                 'post_type'   => 'applicant',
-                'post_status' => 'publish',
+                'post_status' => 'private',
                 'post_title'  => $data['name'],
             ], true);
 
@@ -285,19 +375,49 @@
             );
         }
 
+        private function delete_uploaded_cv($file)
+        {
+            if (
+                !is_string($file) ||
+                !file_exists($file)
+            ) {
+                return;
+            }
+
+            require_once ABSPATH . 'wp-admin/includes/file.php';
+
+            wp_delete_file($file);
+        }
+
         /**
          * Custom upload foldrer
          */
         public function application_upload_dir($dirs){
 
-            $subdir = self::UPLOAD_SUBDIR. '/'. $this->current_job_folder;
+            if (empty($this->current_job_folder)) {
+                return $dirs;
+            }
+
+            $folder = sanitize_file_name(
+                $this->current_job_folder
+            );
+
+            $subdir = self::UPLOAD_SUBDIR. '/'. $folder;
+            $path = $dirs['basedir'] . $subdir;
+
+            if (!wp_mkdir_p($path)) {
+                $this->log('CV upload failed: unable to create directory.');
+                return $dirs;
+            }
+
+            if (!is_dir($path) || !is_writable($path)) {
+                $this->log('CV upload failed: directory unavailable.');
+                return $dirs;
+            }
+
             $dirs['subdir'] = $subdir;
-            $dirs['path']   = $dirs['basedir'] . $subdir;
+            $dirs['path']   = $path;
             $dirs['url']    = $dirs['baseurl'] . $subdir;
-
-            //create folder
-
-            wp_mkdir_p($dirs['path']);
 
             return $dirs;
         }
